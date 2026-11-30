@@ -147,6 +147,14 @@ class ClassifyScoreModTest(parameterized.TestCase):
     self.assertEqual(pattern.kind, ScoreKind.ALIBI)
     torch.testing.assert_close(pattern.slopes, slopes)
 
+  def test_alibi_reading_batch_index(self):
+    slopes = -torch.linspace(0.01, 0.5, 8)
+
+    def score_mod(s, b, h, q, kv):
+      return s + slopes[h.long()] * (q - kv) + 0 * b
+
+    self.assertEqual(self._classify(score_mod).kind, ScoreKind.ALIBI)
+
   def test_relative_bias_is_arbitrary(self):
     self.assertEqual(
         self._classify(lambda s, b, h, q, kv: s + (q - kv).abs() * 0.01).kind,

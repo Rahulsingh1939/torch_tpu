@@ -283,10 +283,9 @@ def classify_score_mod(
     )
 
   q_idx, kv_idx = randint(q_len), randint(kv_len)
-  b_idx = torch.zeros(n, dtype=torch.int32, device=device)
 
   def call(s, h, q, kv):
-    return score_mod(s, b_idx, h, q, kv).to(torch.float32)
+    return score_mod(s, torch.zeros_like(q), h, q, kv).to(torch.float32)
 
   try:
     with torch.no_grad():
@@ -319,14 +318,11 @@ def _fit_alibi(
     call, scores, num_heads, q_idx, kv_idx, device
 ) -> torch.Tensor | None:
   """Returns per-head slopes if score_mod is `score + slope[h] * (q - kv)`."""
-  zero = torch.zeros(1, dtype=torch.float32, device=device)
-  one = torch.ones(1, dtype=torch.int32, device=device)
-  slopes = []
-  for head in range(num_heads):
-    h = torch.full((1,), head, dtype=torch.int32, device=device)
-    # Bias for q - kv == 1, with score 0.
-    slopes.append(float(call(zero, h, one, 0 * one)[0]))
-  slopes_t = torch.tensor(slopes, dtype=torch.float32)
+  # The bias of each head at q - kv == 1 and score 0 is its slope.
+  h = torch.arange(num_heads, dtype=torch.int32, device=device)
+  zero = torch.zeros(num_heads, dtype=torch.float32, device=device)
+  one = torch.ones(num_heads, dtype=torch.int32, device=device)
+  slopes_t = call(zero, h, one, 0 * one).cpu()
   n = scores.numel()
   heads = torch.arange(n, dtype=torch.int32, device=device) % num_heads
   bias = slopes_t.to(device)[heads.long()] * (q_idx - kv_idx).float()

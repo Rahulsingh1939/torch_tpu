@@ -120,6 +120,15 @@ torch_tpu_py_library(
 )
 
 torch_tpu_py_library(
+    name = "flex_attention_routing",
+    srcs = ["flex_attention_routing.py"],
+    deps = [
+        ":flex_pattern",
+        "//shims/torch:pytorch",
+    ],
+)
+
+torch_tpu_py_library(
     name = "flex_pattern",
     srcs = ["flex_pattern.py"],
     deps = ["//shims/torch:pytorch"],
