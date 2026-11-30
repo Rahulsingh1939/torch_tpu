@@ -137,7 +137,13 @@ and [torchtpu-feedback@google.com](mailto:torchtpu-feedback@google.com).
         rank with `@torch.tpu.distributed.spmd_safe` (covering the whole
         compiled function when using `torch.compile`) is the recommended way to
         enable XLA compute/communication overlap.
-*   TorchTPU does not currently have native FlexAttention support
+*   FlexAttention (`torch.nn.attention.flex_attention`) runs on TPU in
+    `bfloat16` and `float32`. Causal, sliding-window, and document masks and
+    logit soft-capping use flash attention or SplashAttention (which needs
+    JAX). Other `score_mod` and `mask_mod` functions use a TorchTPU kernel
+    whose backward pass recomputes attention, which is slower than a fused
+    kernel. Requesting `max_scores` falls back to PyTorch's reference
+    implementation.
 *   Current generation TPUs do not support matmul accumulation in lower
     precision than fp32 (e.g., tf32).
 *   Only one process can access a TPU device, limiting support for co-located RL

@@ -1,112 +1,109 @@
 # Lower FlexAttention to TPU kernels
 
 This page describes how TorchTPU runs `torch.nn.attention.flex_attention` on TPU
-and what remains to make every FlexAttention variant fast in training. Read it
-if you work on the FlexAttention kernels, the `flex_attention` redirect, or
+and what remains to make every variant as fast as a fused kernel. Read it if you
+work on the FlexAttention kernels, the `flex_attention` redirect, or the
 SplashAttention integration.
 
-## Current state
+## How a call reaches a kernel
 
-TorchTPU has three FlexAttention code paths. They differ in coverage and speed.
+`flex_attention_redirect.patch()` replaces `flex_attention` when TorchTPU loads.
+For a TPU call it asks `flex_attention_routing.choose` for a route, and uses
+the cheapest kernel that reproduces the call exactly:
 
-*   **SDPA redirect**
-    (`src/torch_tpu/_internal/compile/flex_attention_redirect.py`). Handles the
-    case with no `score_mod` and no requested LSE. It detects a causal mask or
-    equal-length packed documents by evaluating the `BlockMask`, and calls
-    `scaled_dot_product_attention`. Any other mask is passed as a dense additive
-    bias, which materializes an S x S tensor.
-*   **Kiln kernels** (`csrc/ops/flex_attention/` and
-    `src/torch_tpu/_internal/compile/flex_attention.py`). A forward kernel and a
-    dK/dV backward kernel that visit only the KV blocks listed in the
-    `BlockMask`. They splice `score_mod` and `mask_mod` into the tile as
-    StableHLO, so any pointwise callable works. Supported dtypes are `bfloat16`
-    and `float32`. Nothing in the public `flex_attention` call reaches these
-    kernels yet, only tests do.
-*   **Upstream fallback.** Everything else runs PyTorch's eager reference
-    implementation, which also materializes S x S scores.
-
-The kernels have these gaps:
-
-*   No dQ kernel, so `flex_attention_bwd` returns only `dk` and `dv`.
-*   No gradient through `score_mod`, so a differentiable bias such as a learned
-    relative position bias cannot train.
-*   No autograd registration. The kernels are not reachable from
-    `torch.autograd` or from the `flex_attention` higher-order operator under
-    `torch.compile`.
-*   Block sizes divide the sequence length. Variable lengths need padding.
-
-## Lowering tiers
-
-Pick the cheapest tier that reproduces the mask and score exactly.
-
-| Tier | Mask and score | Target |
+| Route | When | Kernel |
 | --- | --- | --- |
-| 1 | Full, causal, sliding window, documents, soft-cap | SplashAttention through `torch.tpu.pallas.jax_op` |
-| 2 | Any pointwise `score_mod` or `mask_mod` (ALiBi, prefix LM, composed masks) | Kiln kernels |
-| 3 | Data-dependent Python control flow | Upstream fallback |
+| `SDPA` | No `score_mod`, no LSE requested | Flash attention through `scaled_dot_product_attention` |
+| `SPLASH` | Sliding window, documents, or soft-capping, with JAX installed | SplashAttention through `splash_sdpa` |
+| `KILN` | Any other `score_mod`, or an LSE request | Kiln forward kernel and a recomputing backward |
+| `UPSTREAM` | `float16`, `max_scores`, or invalid head counts | PyTorch's reference path |
 
-Tier 1 reuses the existing `splash_sdpa` wrapper in
-`src/torch_tpu/_internal/ops/splash_attention.py`. It already builds causal and
-local masks and accepts segment ids. It needs a soft-cap argument, because it
-currently passes `attn_logits_soft_cap=None` to the JAX kernel.
+The `SDPA` route keeps its existing behavior: causal masks use `is_causal`,
+equal-length documents are folded into the batch, and other masks become an
+additive bias, which costs S x S memory.
+
+The `SPLASH` route needs `q_len == kv_len`, a length that is a multiple of 128,
+and a `BlockMask` that lists exactly the blocks where `mask_mod` is True,
+because SplashAttention builds its own block lists.
+
+The `KILN` route needs block sizes that divide the sequence lengths. Under
+`torch.compile`, this route runs outside the graph.
 
 ## Classify masks and score mods
 
-`src/torch_tpu/_internal/compile/flex_pattern.py` decides the tier. It
-evaluates the callable instead of walking the FX graph, so it recognizes a
-pattern however it is written (`q_idx >= kv_idx`, `kv_idx <= q_idx`).
+`flex_pattern` decides the patterns. It evaluates the callable instead of
+walking the FX graph, so it recognizes a pattern however it is written
+(`q_idx >= kv_idx`, `kv_idx <= q_idx`).
 
 *   `classify_mask_mod` returns `FULL`, `CAUSAL`, `SLIDING_WINDOW`, `DOCUMENT`
     or `ARBITRARY`. It reports a pattern only if it matches the callable at
-    every `(q_idx, kv_idx)`, evaluated in chunks of 1,024 rows so that memory
-    stays bounded for long sequences. Document ids are recovered from where
-    token `i` cannot see token `i - 1`.
+    every `(q_idx, kv_idx)`, evaluated in chunks of 1,024 rows. Document ids
+    come from where token `i` cannot see token `i - 1`.
 *   `classify_score_mod` returns `NONE`, `SOFT_CAP`, `ALIBI` or `ARBITRARY`. It
     fits the parameter (the cap, or one slope per head) and then checks the fit
-    on 64 random probes of score, head, query index and key index.
+    on 64 random probes.
 
-Classification only inspects batch 0 and head 0, so use it only when the
-`BlockMask` has a single batch and head entry.
+Classification inspects only batch 0 and head 0, so the redirect uses it only
+for a `BlockMask` with one batch and head entry. Results are cached per
+`BlockMask` and per `score_mod`. Under `torch.compile`, the routing decision is
+a `torch.compiler.assume_constant_result`, so it is made once at trace time.
+
+## Backward of the Kiln route
+
+`flex_attention_autograd.attention` wraps the Kiln forward kernel in an
+`autograd.Function`. Its backward recomputes attention for chunks of query rows,
+holding at most 2^26 scores at a time, and differentiates them. It returns
+`dq`, `dk`, `dv`, and the gradients of every tensor that `score_mod` reads,
+such as learned ALiBi slopes or a relative position bias table. It finds those
+tensors by walking the autograd graph of one `score_mod` call.
 
 ## Numerical conventions
 
 These details decide whether a kernel that compiles also matches PyTorch.
 
-*   **LSE units.** The `flex_attention` operator returns the LSE in log2 units,
-    which the Kiln path already matches. SplashAttention returns natural-log
-    units, so divide by `ln(2)` after calling it.
-*   **Scale.** The Splash kernel does not apply `sm_scale`. Multiply the query
-    by the scale before the call, which also keeps `dq` correct.
-*   **Mask value.** Use a large finite negative value, never `-inf`. A tile
-    that masks every key of a row otherwise produces `NaN`.
-*   **Empty rows.** A row with no visible key, such as a document mask combined
-    with a window, must return zeros and an LSE of `-inf`. The Kiln tests cover
-    this case.
-*   **Block sizes.** The default 512-token blocks can be slower than compiled
-    SDPA. Choose block sizes per sequence length and benchmark them.
-*   **Dynamic shapes.** Pallas kernels registered with `jax_op` do not support
-    bounded dynamic shapes. Pad to a multiple of the block size and mask the
-    padding.
+*   **LSE units.** `flex_attention` returns the LSE in natural-log units. The
+    Kiln kernel returns log2 units, so the redirect multiplies by `ln(2)`.
+    SplashAttention returns natural-log units.
+*   **Window size.** A sliding-window `mask_mod` with `q_idx - kv_idx < W` lets
+    a query see `W` keys, itself included. SplashAttention's `LocalMask` counts
+    only earlier keys, so the redirect passes `W - 1`.
+*   **Scale.** The Splash kernel does not apply `sm_scale`. `splash_sdpa`
+    multiplies the query by the scale before the call, which also keeps `dq`
+    correct.
+*   **Soft-capping.** `flex_attention` applies `score_mod` to the scaled score,
+    and SplashAttention applies the cap to the logits of the scaled query, so
+    both compute `cap * tanh(q k^T * scale / cap)`.
+*   **Empty rows.** A row with no visible key returns zeros. The recomputing
+    backward also returns zero gradients for it instead of `NaN`.
+*   **Dynamic shapes.** Pallas kernels do not support bounded dynamic shapes.
+    Pad to a multiple of the block size and mask the padding.
 
 ## Test and benchmark
 
-*   `tests/compile/flex_pattern_test.py` tests the classifier on CPU.
-*   `tests/compile/flex_attention_test.py` tests the Kiln kernels on TPU.
-*   `examples/flex_attention/flex_attention_benchmark.py` compares forward and
-    backward against an fp32 reference and reports tokens per second and MFU
-    for causal, sliding window, document, soft-cap, and ALiBi variants on a
-    Llama-style GQA block. See its
-    [README](../../examples/flex_attention/README.md).
+These tests run on CPU:
+
+*   `tests/compile/flex_pattern_test.py`: the classifier.
+*   `tests/compile/flex_attention_routing_test.py`: the routing rules.
+*   `tests/compile/flex_attention_autograd_test.py`: the recomputing backward,
+    against autograd of a dense reference.
+*   `tests/pallas/splash_attention_jax_test.py`: SplashAttention with
+    soft-capping and windows, in Pallas interpret mode.
+
+These tests need a TPU:
+
+*   `tests/compile/flex_attention_test.py`: the Kiln kernels.
+*   `tests/compile/flex_attention_redirect_test.py`: each route end to end,
+    eager and compiled, including gradients.
+
+`examples/flex_attention/flex_attention_benchmark.py` compares forward and
+backward against an fp32 reference and reports tokens per second and MFU on a
+Llama-style GQA block. See its
+[README](../../examples/flex_attention/README.md).
 
 ## Remaining work
 
-1.  Route the redirect through the classifier, and send tier 1 patterns to
-    `splash_sdpa`. Add soft-cap support to `splash_sdpa`.
-2.  Add a dQ kernel next to `_flex_attention_bwd_dkv` and register forward and
-    backward with `torch.autograd`, so tier 2 trains.
-3.  Differentiate `score_mod` in the dK/dV and dQ kernels.
-4.  Lower the `flex_attention` higher-order operator under `torch.compile`
-    through the same entry points.
-5.  Run the benchmark on TPU and tune block sizes per sequence length.
-6.  Remove the FlexAttention limitation from `docs/intro_to_torchtpu.md` when
-    steps 1 to 4 land.
+1.  Replace the recomputing backward with a fused Kiln dQ kernel next to
+    `_flex_attention_bwd_dkv`, with `score_mod` differentiated in the tile.
+2.  Run the Kiln route inside the `torch.compile` graph instead of outside it.
+3.  Tune SplashAttention block sizes per sequence length from benchmark runs.
+4.  Route ALiBi to a SplashAttention variant with an additive bias.
