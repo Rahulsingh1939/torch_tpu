@@ -110,7 +110,15 @@ torch_tpu_py_library(
 torch_tpu_py_library(
     name = "flex_attention_redirect",
     srcs = ["flex_attention_redirect.py"],
-    deps = ["//shims/torch:pytorch"],
+    # Imports //src/torch_tpu/_internal/ops:splash_attention lazily, only when
+    # JAX is installed, so that JAX stays optional.
+    deps = [
+        ":flex_attention",
+        ":flex_attention_autograd",
+        ":flex_attention_routing",
+        ":flex_pattern",
+        "//shims/torch:pytorch",
+    ],
 )
 
 torch_tpu_py_library(

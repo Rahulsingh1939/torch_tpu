@@ -141,7 +141,7 @@ def _inner_mask(
   return lambda q, kv: (q >= kv) & (q - kv < window)
 
 
-def _segment_ids(
+def document_ids(
     mask_mod: Callable[..., torch.Tensor], q_len: int, device: torch.device
 ) -> torch.Tensor | None:
   """Derives document ids from whether token i sees token i - 1.
@@ -195,7 +195,7 @@ def classify_mask_mod(
 
       if q_len != kv_len:
         return arbitrary
-      ids = _segment_ids(mask_mod, q_len, device)
+      ids = document_ids(mask_mod, q_len, device)
       if ids is None or int(ids[-1]) == 0:
         return arbitrary
       same_doc = lambda q, kv: ids[q.long()] == ids[kv.long()]

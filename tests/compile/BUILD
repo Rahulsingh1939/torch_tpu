@@ -71,6 +71,22 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "flex_attention_redirect_test",
+    srcs = ["flex_attention_redirect_test.py"],
+    tags = ["requires-tpu-v5lite"],
+    deps = [
+        "//csrc/eager:tpu_aten_kernels",
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu",
+        "//src/torch_tpu/_internal/compile:flex_attention",
+        "//src/torch_tpu/_internal/ops:splash_attention",
+        "@pypi//jax",
+    ],
+)
+
+torch_tpu_py_test(
     name = "flex_attention_routing_test",
     srcs = ["flex_attention_routing_test.py"],
     deps = [
