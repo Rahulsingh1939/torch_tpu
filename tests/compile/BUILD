@@ -60,6 +60,17 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "flex_pattern_test",
+    srcs = ["flex_pattern_test.py"],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//shims/torch:pytorch",
+        "//src/torch_tpu/_internal/compile:flex_pattern",
+    ],
+)
+
+torch_tpu_py_test(
     name = "detect_causal_mask_test",
     srcs = ["detect_causal_mask_test.py"],
     # Run on single-chip TPU v7 for faster TorchDynamo/Inductor compilation
