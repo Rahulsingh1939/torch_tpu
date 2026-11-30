@@ -71,6 +71,18 @@ torch_tpu_py_test(
 )
 
 torch_tpu_py_test(
+    name = "splash_attention_jax_test",
+    srcs = ["splash_attention_jax_test.py"],
+    deps = [
+        "//shims/absl_py/testing:absltest",
+        "//shims/absl_py/testing:parameterized",
+        "//src/torch_tpu/_internal/ops:splash_attention",
+        "@pypi//jax",
+        "@pypi//numpy",
+    ],
+)
+
+torch_tpu_py_test(
     name = "pallas_signature_test",
     srcs = ["pallas_signature_test.py"],
     env = {

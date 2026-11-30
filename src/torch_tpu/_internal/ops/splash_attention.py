@@ -257,6 +257,8 @@ def _make_splash_attention_fn(
     v_layout: str = "HEAD_DIM_MINOR",
     use_vmap_bwd: bool = True,
     kv_seq_len: int | None = None,
+    attn_logits_soft_cap: float | None = None,
+    interpret: bool = False,
 ):
   """Create JAX splash attention forward and backward functions.
 
@@ -281,6 +283,10 @@ def _make_splash_attention_fn(
     v_layout: Value tensor layout.
     use_vmap_bwd: Whether to vmap backward pass.
     kv_seq_len: Key/value sequence length, or None to match ``seq_len``.
+    attn_logits_soft_cap: If set, scaled logits ``s`` become ``cap * tanh(s /
+      cap)`` before masking, as in Gemma 2.
+    interpret: Run the Pallas kernels in interpret mode, which also works on
+      CPU. For tests only.
 
   Returns:
     (splash_fn, splash_bwd_fn): forward function taking
@@ -351,9 +357,9 @@ def _make_splash_attention_fn(
       _make_numpy_splash_mask_infos(multi_head_mask, block_sizes)
   )
   _mask_value = _DEFAULT_MASK_VALUE
-  _attn_logits_soft_cap = None
+  _attn_logits_soft_cap = attn_logits_soft_cap
   _residual_checkpoint_name = None
-  _interpret = False
+  _interpret = interpret
 
   def _single_fwd_with_lse(q_b, k_b, v_b, seg_b):
     """Forward for one batch element; returns (out_b, logsumexp_b)."""
@@ -652,6 +658,7 @@ def splash_sdpa(
     is_causal: bool = True,
     local_window_size: int | None = None,
     segment_ids: torch.Tensor | None = None,
+    attn_logits_soft_cap: float | None = None,
     enable_gqa: bool = False,  # Kept for API compatibility
     block_q: int | None = None,
     block_kv: int | None = None,
@@ -693,6 +700,8 @@ def splash_sdpa(
     segment_ids: Optional integer tensor of shape ``(batch, seq_len)`` with
       document/segment IDs for packed self-attention sequences (``seq_len ==
       kv_seq_len``). Tokens only attend to tokens with the same segment ID.
+    attn_logits_soft_cap: If set, a positive cap applied to the scaled logits
+      ``s`` as ``cap * tanh(s / cap)`` before masking (Gemma 2 soft-capping).
     enable_gqa: Kept for API compatibility.
     block_q: Block size for Q. Defaults to the largest multiple of 128 (<= 512)
       that divides ``seq_len``.
@@ -754,6 +763,10 @@ def splash_sdpa(
   segment_ids = _normalize_segment_ids(
       segment_ids, batch_size, seq_len, kv_seq_len
   )
+  if attn_logits_soft_cap is not None and not attn_logits_soft_cap > 0:
+    raise ValueError(
+        f"attn_logits_soft_cap must be positive, got {attn_logits_soft_cap}"
+    )
 
   if block_dkv is not None:
     if block_q_dkv is None:
@@ -794,6 +807,9 @@ def splash_sdpa(
       scale=scale,
       is_causal=is_causal,
       local_window_size=local_window_size,
+      attn_logits_soft_cap=(
+          None if attn_logits_soft_cap is None else float(attn_logits_soft_cap)
+      ),
       block_q=block_q,
       block_kv=block_kv,
       block_kv_compute=block_kv_compute,
