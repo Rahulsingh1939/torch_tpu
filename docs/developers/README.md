@@ -10,6 +10,7 @@ TorchTPU, read the documentation in the [parent directory](../README.md).
 
 *   [API design guide](api_design_guide.md)
 *   [API policy](api_policy.md)
+*   [Lower FlexAttention to TPU kernels](flex_attention_lowering.md)
 
 ## Contributing
 
